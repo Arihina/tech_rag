@@ -24,8 +24,17 @@ def trim_docs(docs: list[DocResult] | None) -> list[dict] | None:
     if not docs:
         return None
     return [
-        {"text": d["text"], "source": d["source"],
-            "score": round(d["score"], 3)}
+        {
+            "text": d["text"],
+            "source": d["source"],
+            "score": round(d["score"], 3),
+            "document_id": d.get("document_id"),
+            "filename": d.get("filename"),
+            "title": d.get("title"),
+            "authors": d.get("authors"),
+            "year": d.get("year"),
+            "pages": d.get("pages"),
+        }
         for d in docs
     ]
 
