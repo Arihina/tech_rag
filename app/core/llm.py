@@ -1,11 +1,14 @@
 from __future__ import annotations
 import re
+import logging
 from typing import Generator
 import ollama
 
-from app.core.retrieval import retrieve, DocResult
+from app.core.retrieval import retrieve, DocResult, CorpusUnavailableError
 from app.core.config import settings
 
+
+logger = logging.getLogger("tech_rag.llm")
 
 OLLAMA_HOST = settings.OLLAMA_HOST
 OLLAMA_MODEL = settings.OLLAMA_MODEL
@@ -14,6 +17,11 @@ RAG_MIN_SCORE = 0.013
 REFUSAL_TEXT = (
     "В загруженной технической документации ответ на этот вопрос не найден. "
     "Уточните формулировку или проверьте, что нужный документ загружен."
+)
+
+CORPUS_UNAVAILABLE_TEXT = (
+    "Корпус технической документации сейчас недоступен. "
+    "Попробуйте позже или обратитесь к администратору."
 )
 
 _CITE_RE = re.compile(r"\[(\d{1,2})\]")
@@ -85,14 +93,8 @@ def _general_prompt(
 
 
 def _doc_location(doc: DocResult) -> str:
-    parts = []
-    source = doc.get("source")
-    if source:
-        parts.append(str(source))
-    section = doc.get("section")
-    if section:
-        parts.append(str(section))
-    return " · ".join(parts)
+    """Подпись чанка в контексте — структурированная цитата из _source."""
+    return doc.get("citation") or doc.get("source") or ""
 
 
 def _build_context(docs: list[DocResult], max_chars: int) -> str:
@@ -135,33 +137,28 @@ def _rag_prompt(
 
 
 def _sources_from_citations(answer: str, docs: list[DocResult]) -> list[str]:
-    """Извлекает использованные источники из цитат [n] в ответе."""
-    used: set[str] = set()
+    """Извлекает использованные источники из цитат [n] в ответе.
+
+    Возвращает структурированные подписи (document_id/filename/title/authors/
+    year/pages), в порядке первого упоминания, без дублей.
+    """
+    used: list[str] = []
+    seen: set[str] = set()
     for m in _CITE_RE.finditer(answer):
         n = int(m.group(1))
         if 1 <= n <= len(docs):
-            used.add(docs[n - 1].get("source", "unknown"))
-    return sorted(used)
-
-
-def find_used_sources(answer: str, docs: list[DocResult]) -> list[str]:
-    """Fallback, если модель не поставила цитаты [n]."""
-    lower = answer.lower()
-    used: set[str] = set()
-    for doc in docs:
-        overlap = sum(1 for w in doc["text"].lower().split() if w in lower)
-        if overlap > 5:
-            used.add(doc["source"])
-    return sorted(used)
+            citation = docs[n - 1].get("citation") or docs[n - 1].get("source") or "unknown"
+            if citation not in seen:
+                seen.add(citation)
+                used.append(citation)
+    return used
 
 
 def _resolved_sources(answer: str, docs: list[DocResult]) -> list[str] | None:
-    """Цитаты [n] — основной способ, эвристика — только запасной."""
+    """Источники — только из цитат [n] в ответе (эвристика по пересечению
+    слов удалена; подписи строятся из структурированных полей _source)."""
     cited = _sources_from_citations(answer, docs)
-    if cited:
-        return cited
-    overlap = find_used_sources(answer, docs)
-    return overlap or None
+    return cited or None
 
 
 def _retrieval_query(question: str) -> str:
@@ -192,7 +189,15 @@ def stream_answer(
     if is_small_talk(question):
         prompt = _general_prompt(history, question, instructions)
     else:
-        docs = retrieve(_retrieval_query(question))
+        try:
+            docs = retrieve(_retrieval_query(question))
+        except CorpusUnavailableError as exc:
+            logger.error("корпус недоступен: %s", exc)
+            yield "", None, None, None
+            yield CORPUS_UNAVAILABLE_TEXT, None, None, None
+            yield "", None, None, _empty_usage()
+            return
+
         if not docs or docs[0]["score"] < RAG_MIN_SCORE:
             if settings.ALLOW_GENERAL_ANSWER:
                 prompt = _general_prompt(history, question, instructions)

@@ -1,302 +1,276 @@
 from __future__ import annotations
 
-import re
+"""Read-only retrieval по техническому корпусу techdocs (OpenSearch).
+
+tech_rag больше не держит собственный retrieval-стек (Qdrant, bge-m3, BM25):
+- векторизация запроса — HTTP к ingestion ``POST /embed``;
+- конфиг набора (top_k, score_threshold) — ``GET /v1/internal/rags/{id}``;
+- поиск — три ветки (BM25/kNN/sparse) + exact-ветка, RRF-фьюжн по OpenSearch.
+
+Никаких побочных эффектов на импорте: клиенты создаются лениво, при первом
+запросе. ``retrieve()`` остаётся синхронным (его вызывает ``stream_answer`` в
+threadpool), поэтому и OpenSearch, и httpx здесь синхронные.
+"""
+
+import logging
 import threading
+import time
+import uuid
 
-import numpy as np
-from qdrant_client import QdrantClient, models
-from rank_bm25 import BM25Okapi
-from sentence_transformers import SentenceTransformer
+from opensearchpy import OpenSearch
 
+from app.clients.embed import EmbedClient, EmbedError
+from app.clients.ingest import IngestClient, IngestError, RagConfig, RagNotFound
+from app.clients.opensearch import make_opensearch_client
 from app.core.config import settings
+from app.search.hybrid import (
+    aggregate_by_document,
+    hybrid_search,
+)
 
-
-QDRANT_COLLECTION = settings.QDRANT_COLLECTION
-EMBED_MODEL = settings.EMBED_MODEL
-
-
-RETRIEVAL_THRESHOLD = 0.35
-RETRIEVAL_TOP_K = 10
-RRF_K = 60
-DEDUP_THRESHOLD = 0.85
-
-CHUNK_TYPE_BOOST: dict[str, float] = {
-    "paragraph": 0.00,
-    "table": 0.03,
-    "code": 0.04,
-    "heading": -0.05,
-}
-
+logger = logging.getLogger("tech_rag.retrieval")
 
 type DocResult = dict
 
-
-qdrant_client = QdrantClient(
-    url=settings.qdrant_url,
-    api_key=settings.QDRANT_API_KEY,
-    prefer_grpc=settings.QDRANT_PREFER_GRPC,
-)
-
-_embed_model: SentenceTransformer | None = None
-_embed_lock = threading.Lock()
-
-documents: list[str] = []
-metadatas: list[dict] = []
-point_ids: list[str] = []
-bm25: BM25Okapi | None = None
+# Как часто перечитывать конфиг набора из ingestion (top_k/score_threshold).
+_CONFIG_TTL_SECONDS = 30.0
 
 
-def _tokenize(text: str) -> list[str]:
-    return re.sub(r"[^\w\s]", " ", text.lower()).split()
+class CorpusUnavailableError(RuntimeError):
+    """Корпус технической документации пуст/недоступен или неверно настроен.
 
-
-def _enrich_text(text: str, meta: dict) -> str:
-    section = meta.get("section", "").strip()
-    if section and section not in text:
-        return f"{section}\n{text}"
-    return text
-
-
-def get_embed_model() -> SentenceTransformer:
-    """Ленивая загрузка эмбеддера (один раз на процесс, потокобезопасно)."""
-    global _embed_model
-
-    if _embed_model is not None:
-        return _embed_model
-
-    with _embed_lock:
-        if _embed_model is None:
-            _embed_model = SentenceTransformer(
-                EMBED_MODEL,
-                device=settings.EMBED_DEVICE or None,
-                local_files_only=True,
-            )
-            _validate_dimension(_embed_model)
-    return _embed_model
-
-
-def _validate_dimension(model: SentenceTransformer) -> None:
-    """Fail-fast при несовпадении размерности коллекции и модели.
-
-    Несовпадение (например, индекс построен моделью с размерностью 384, а
-    запросы идут bge-m3 1024) не даёт исключения в query-time — Qdrant
-    вернёт ошибку, а мы её поймаем и получим пустую выдачу. Здесь проверяем
-    заранее.
+    Отличается от «ответ не найден»: здесь нельзя искать в принципе, и
+    пользователю надо сказать «корпус недоступен», а не «не нашёл ответ».
     """
+
+
+_embed_client: EmbedClient | None = None
+_ingest_client: IngestClient | None = None
+_os_client: OpenSearch | None = None
+_clients_lock = threading.Lock()
+
+_config_cache: dict = {"config": None, "ts": 0.0}
+
+
+def _get_embed_client() -> EmbedClient:
+    global _embed_client
+    if _embed_client is None:
+        with _clients_lock:
+            if _embed_client is None:
+                _embed_client = EmbedClient()
+    return _embed_client
+
+
+def _get_ingest_client() -> IngestClient:
+    global _ingest_client
+    if _ingest_client is None:
+        with _clients_lock:
+            if _ingest_client is None:
+                _ingest_client = IngestClient()
+    return _ingest_client
+
+
+def _get_os_client() -> OpenSearch:
+    global _os_client
+    if _os_client is None:
+        with _clients_lock:
+            if _os_client is None:
+                _os_client = make_opensearch_client()
+    return _os_client
+
+
+def _first_page(pages) -> int | None:
+    if isinstance(pages, (list, tuple)) and pages:
+        pages = pages[0]
+    if isinstance(pages, bool):
+        return None
+    if isinstance(pages, (int, float)):
+        return int(pages)
+    return None
+
+
+def _format_authors(authors) -> str:
+    if not authors:
+        return ""
+    if not isinstance(authors, (list, tuple)):
+        authors = [authors]
+    names = [str(a).strip() for a in authors if str(a).strip()]
+    if not names:
+        return ""
+    if len(names) == 1:
+        return names[0]
+    if len(names) == 2:
+        return f"{names[0]} и {names[1]}"
+    return f"{names[0]} и др."
+
+
+def format_citation(source: dict) -> str:
+    """Подпись цитаты из ``_source`` чанка.
+
+    ``[1] Иванов и др., 2024, с. 12`` — здесь возвращается строка БЕЗ ``[n]``
+    (номер добавляет генерация). При нехватке полей — ``filename``.
+    """
+    source = source or {}
+    author_part = _format_authors(source.get("authors"))
+    year = source.get("year")
+    page = _first_page(source.get("pages"))
+
+    parts: list[str] = []
+    if author_part:
+        parts.append(author_part)
+    if year:
+        parts.append(str(year))
+    if page is not None:
+        parts.append(f"с. {page}")
+
+    if parts:
+        return ", ".join(parts)
+    filename = source.get("filename")
+    if filename:
+        return str(filename)
+    return "источник"
+
+
+def _resolve_config() -> RagConfig:
+    """Конфиг технического набора с TTL-кэшем.
+
+    Fail-closed по смыслу задачи: пустой набор или чужой индекс — это
+    ``CorpusUnavailableError``, а не пустой поиск.
+    """
+    now = time.monotonic()
+    cached = _config_cache.get("config")
+    if cached is not None and now - _config_cache["ts"] < _CONFIG_TTL_SECONDS:
+        return cached
+
+    tech_rag_id = settings.tech_rag_id_uuid
+    if tech_rag_id is None:
+        raise CorpusUnavailableError(
+            "TECH_RAG_ID не задан — корпус технической документации недоступен.")
+
     try:
-        if not qdrant_client.collection_exists(QDRANT_COLLECTION):
-            return
-        info = qdrant_client.get_collection(QDRANT_COLLECTION)
-        vectors = getattr(info.config.params, "vectors", None)
-        size = getattr(vectors, "size", None)
-        if size is None:
-            return
-        model_dim = int(model.get_embedding_dimension())
-        if size != model_dim:
-            raise RuntimeError(
-                f"Коллекция '{QDRANT_COLLECTION}' имеет размерность {size}, "
-                f"а модель '{EMBED_MODEL}' — {model_dim}. Переиндексируйте "
-                f"коллекцию той же моделью (index_qdrant.py --reset)."
-            )
-    except RuntimeError:
-        raise
-    except Exception as exc:
-        print(f"[retrieval] Не удалось проверить размерность коллекции: {exc}")
+        cfg = _get_ingest_client().get_rag(
+            tech_rag_id, settings.tech_reader_user_id_uuid)
+    except RagNotFound as exc:
+        raise CorpusUnavailableError(
+            f"технический набор {tech_rag_id} не найден: {exc}")
+    except IngestError as exc:
+        raise CorpusUnavailableError(f"ingestion недоступен: {exc}")
+
+    if cfg.status == "empty":
+        raise CorpusUnavailableError(
+            "корпус технической документации пуст (статус empty).")
+
+    if cfg.index_name not in {settings.TECHDOCS_INDEX_NAME, settings.TECHDOCS_ALIAS}:
+        raise CorpusUnavailableError(
+            f"набор указывает на индекс {cfg.index_name!r}, а не на techdocs.")
+
+    _config_cache["config"] = cfg
+    _config_cache["ts"] = now
+    return cfg
 
 
-def _load_corpus() -> None:
-    global documents, metadatas, point_ids
+def _backfill_missing_filenames(docs: list[DocResult]) -> None:
+    """Fallback: если _source чанка не дал filename, подставить его через
+    ingestion ``/v1/internal/documents/lookup`` (batch по document_id).
 
-    documents, metadatas, point_ids = [], [], []
+    В techdocs filename всегда лежит в _source, поэтому путь почти никогда не
+    срабатывает; он оставлен как страховка на случай чанков без метаданных.
+    """
+    missing = [d for d in docs if not d.get("filename") and d.get("document_id")]
+    if not missing:
+        return
 
-    try:
-        if not qdrant_client.collection_exists(QDRANT_COLLECTION):
-            print(f"[retrieval] Коллекция '{QDRANT_COLLECTION}' не существует "
-                  f"— запустите index_qdrant.py")
-            return
-
-        offset = None
-        while True:
-            points, offset = qdrant_client.scroll(
-                collection_name=QDRANT_COLLECTION,
-                limit=512,
-                offset=offset,
-                with_payload=True,
-                with_vectors=False,
-            )
-            for p in points:
-                payload = p.payload or {}
-                documents.append(payload.get("text", ""))
-                metadatas.append(payload)
-                point_ids.append(str(p.id))
-            if offset is None:
-                break
-
-        print(f"[retrieval] Загружено {len(documents)} чанков из Qdrant "
-              f"('{QDRANT_COLLECTION}')")
-    except Exception as exc:
-        print(f"[retrieval] Ошибка загрузки из Qdrant: {exc}")
-        documents, metadatas, point_ids = [], [], []
-
-
-def _init_bm25() -> None:
-    global bm25
-
-    _load_corpus()
-
-    if documents:
-        enriched = [_enrich_text(doc, meta)
-                    for doc, meta in zip(documents, metadatas)]
-        tokenized = [_tokenize(t) for t in enriched]
-        bm25 = BM25Okapi(tokenized)
-        print("[retrieval] BM25-индекс создан")
-    else:
-        bm25 = None
-        print("[retrieval] Предупреждение: BM25-индекс не создан — нет документов")
-
-
-_init_bm25()
-
-
-def reload_corpus() -> None:
-    _init_bm25()
-
-
-def _chunk_score_boost(meta: dict) -> float:
-    chunk_type = meta.get("chunk_type", "paragraph")
-    return CHUNK_TYPE_BOOST.get(chunk_type, 0.0)
-
-
-def _jaccard(a: str, b: str) -> float:
-    sa, sb = set(_tokenize(a)), set(_tokenize(b))
-    if not sa and not sb:
-        return 1.0
-    return len(sa & sb) / len(sa | sb)
-
-
-def _deduplicate(results: list[DocResult]) -> list[DocResult]:
-    if len(results) <= 1:
-        return results
-
-    kept: list[DocResult] = []
-    for candidate in results:
-        is_dup = False
-        for i, existing in enumerate(kept):
-            if candidate["source"] != existing["source"]:
-                continue
-            if _jaccard(candidate["text"], existing["text"]) >= DEDUP_THRESHOLD:
-                if (candidate.get("chunk_type") == "code"
-                        and existing.get("chunk_type") != "code"):
-                    kept[i] = candidate
-                is_dup = True
-                break
-        if not is_dup:
-            kept.append(candidate)
-
-    return kept
-
-
-def _bm25_search(query: str, top_k: int = RETRIEVAL_TOP_K) -> list[DocResult]:
-    if bm25 is None or not documents:
-        return []
-
-    tokens = _tokenize(query)
-    scores = bm25.get_scores(tokens)
-    ranked = np.argsort(scores)[::-1][:top_k]
-
-    results: list[DocResult] = []
-    for idx in ranked:
-        score = float(scores[idx])
-        if score <= 0:
+    ids: list[uuid.UUID] = []
+    for d in missing:
+        try:
+            ids.append(uuid.UUID(str(d["document_id"])))
+        except (ValueError, TypeError):
             continue
-        meta = metadatas[idx] if idx < len(metadatas) else {}
-        results.append({
-            "text": documents[idx],
-            "source": meta.get("source", "unknown"),
-            "chunk_id": point_ids[idx] if idx < len(point_ids) else str(idx),
-            "score": score,
-            "chunk_type": meta.get("chunk_type", ""),
-            "section": meta.get("section", ""),
-            "_meta": meta,
-        })
-
-    return results
-
-
-def _vector_search(query: str, top_k: int = RETRIEVAL_TOP_K) -> list[DocResult]:
-    model = get_embed_model()
+    if not ids:
+        return
 
     try:
-        embedding = model.encode(
-            [query],
-            convert_to_numpy=True,
-            normalize_embeddings=True,
-        )[0].tolist()
+        mapping = _get_ingest_client().lookup_documents(
+            settings.tech_reader_user_id_uuid, ids)
+    except IngestError:
+        logger.warning("documents/lookup упал — filename не подставлен",
+                       exc_info=True)
+        return
 
-        hits = qdrant_client.query_points(
-            collection_name=QDRANT_COLLECTION,
-            query=embedding,
-            limit=top_k * 2,
-            with_payload=True,
-        ).points
-
-        results: list[DocResult] = []
-        for hit in hits:
-            score = float(hit.score)
-            if score < RETRIEVAL_THRESHOLD:
-                continue
-            meta = hit.payload or {}
-            results.append({
-                "text":          meta.get("text", ""),
-                "source":        meta.get("source", "unknown"),
-                "chunk_id":      str(hit.id),
-                "score":         score,
-                "chunk_type":    meta.get("chunk_type", ""),
-                "section":       meta.get("section", ""),
-                "_meta":         meta,
+    by_id = {str(k): v for k, v in mapping.items()}
+    for d in missing:
+        name = by_id.get(str(d["document_id"]))
+        if name:
+            d["filename"] = name
+            d["citation"] = format_citation({
+                "filename": name,
+                "authors": d.get("authors"),
+                "year": d.get("year"),
+                "pages": d.get("pages"),
             })
-            
-        return results
+            d["source"] = d["citation"]
 
-    except Exception as exc:
-        print(f"[retrieval] Qdrant query error: {exc}")
+
+def _hit_to_doc(hit: dict) -> DocResult:
+    source = hit.get("_source") or {}
+    citation = format_citation(source)
+    return {
+        "text": source.get("content", ""),
+        "source": citation,
+        "chunk_id": str(hit.get("_id", "")),
+        "score": float(hit.get("_rrf_score", 0.0)),
+        "document_id": source.get("document_id"),
+        "filename": source.get("filename"),
+        "title": source.get("title"),
+        "authors": source.get("authors"),
+        "year": source.get("year"),
+        "pages": source.get("pages"),
+        "doi": source.get("doi"),
+        "citation": citation,
+    }
+
+
+def retrieve(
+    query: str,
+    top_k: int | None = None,
+    score_threshold: float | None = None,
+) -> list[DocResult]:
+    """Гибридный поиск по techdocs с фильтром rag_id = TECH_RAG_ID.
+
+    Возвращает до ``top_k`` чанков (не более 3 на статью), отсортированных по
+    fused-скору RRF. Бросает ``CorpusUnavailableError``, когда корпус
+    недоступен/пуст/настроен неверно или упали ingestion/OpenSearch.
+    """
+    query = (query or "").strip()
+    if not query:
         return []
 
+    cfg = _resolve_config()
+    top_k = top_k or cfg.top_k
+    if score_threshold is None:
+        score_threshold = cfg.score_threshold
 
-def _rrf_merge(
-    vector_results: list[DocResult],
-    bm25_results:   list[DocResult],
-    top_k:          int,
-) -> list[DocResult]:
-    merged: dict[str, DocResult] = {}
+    try:
+        items = _get_embed_client().embed([query], pool="query")
+    except EmbedError as exc:
+        raise CorpusUnavailableError(f"векторизация недоступна: {exc}")
 
-    for rank, r in enumerate(vector_results):
-        key = r["chunk_id"]
-        rrf = 1.0 / (RRF_K + rank + 1)
-        if key not in merged:
-            merged[key] = {**r, "score": 0.0}
-        merged[key]["score"] += rrf
+    if not items:
+        return []
 
-    for rank, r in enumerate(bm25_results):
-        key = r["chunk_id"]
-        rrf = 1.0 / (RRF_K + rank + 1)
-        if key not in merged:
-            merged[key] = {**r, "score": 0.0}
-        merged[key]["score"] += rrf
+    try:
+        hits = hybrid_search(
+            str(cfg.id), query, items[0].dense, items[0].sparse,
+            client=_get_os_client(),
+            index=settings.search_index,
+            top_k=top_k,
+            score_threshold=score_threshold,
+        )
+    except Exception as exc:
+        logger.warning("OpenSearch недоступен: %s", exc, exc_info=True)
+        raise CorpusUnavailableError(f"OpenSearch недоступен: {exc}")
 
-    for r in merged.values():
-        r["score"] += _chunk_score_boost(r.get("_meta", {}))
-
-    ranked = sorted(merged.values(), key=lambda x: x["score"], reverse=True)
-    deduped = _deduplicate(ranked)
-
-    for r in deduped:
-        r.pop("_meta", None)
-
-    return deduped[:top_k]
-
-
-def retrieve(query: str, top_k: int = RETRIEVAL_TOP_K) -> list[DocResult]:
-    vector = _vector_search(query, top_k * 2)
-    bm25_ = _bm25_search(query, top_k * 2)
-    return _rrf_merge(vector, bm25_, top_k)
+    hits = aggregate_by_document(hits)
+    docs = [_hit_to_doc(hit) for hit in hits[:top_k]]
+    _backfill_missing_filenames(docs)
+    return docs
