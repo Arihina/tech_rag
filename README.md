@@ -1,25 +1,17 @@
 # TechDocs RAG Agent
 
-RAG-агент для технической документации.
+RAG-агент для технической документации (PDF-статьи).
 
+`tech_rag` — **read-only** потребитель общего контура индексации: свой
+retrieval-стек (Qdrant, bge-m3, in-memory BM25, `index_qdrant.py`) убран.
+Единственный writer технического корпуса — `rag_ingestion_service`
+(индекс OpenSearch `techdocs-v1`, алиас `techdocs`).
 
-- **Источник документов** — `.md`/`.txt`
-  файлы (структура типичного репозитория с документацией: `README.md`,
-  `docs/`), с отдельным типом чанка `code` для фрагментов кода — они не
-  режутся сентенс-сплиттером, чтобы не ломать синтаксис.
-
-
-## Чанкинг технической документации
-
-`chunking.py` — иерархический чанкинг с отслеживанием breadcrumb
-по заголовкам плюс:
-
-- fenced code-блоки (` ```lang ... ``` `) выделяются в `chunk_type="code"`
-  и не проходят через сентенс-сплиттер — режутся только по границам строк
-  и только если превышают `MAX_CODE_CHUNK` (3000 символов);
-- HTML- и Markdown-таблицы — `chunk_type="table"`;
-- обычный текст — `chunk_type="paragraph"`, режется по предложениям с
-  перекрытием.
+- **Векторизация запроса** — HTTP к ingestion `POST /embed` (внутренний порт 8012).
+- **Поиск** — три ветки по `techdocs` (BM25 / kNN / sparse) + exact-ветка,
+  RRF-фьюжн, фильтр `rag_id = TECH_RAG_ID`.
+- **Конфиг набора** (`top_k`, `score_threshold`) — `GET /v1/internal/rags/{id}`.
+- **Локальная модель** — только Ollama (генерация).
 
 ## Запуск
 
@@ -28,22 +20,17 @@ python3 -m venv venv
 source venv/bin/activate
 pip install -r requirements.txt
 
-sudo docker compose up -d   # поднимет Postgres (5435) и Qdrant 6335
+sudo docker compose up -d   # поднимет только Postgres (5435)
 
 alembic upgrade head
 ```
 
 > Схему ведёт только Alembic — приложение не создаёт таблицы при старте.
 > `alembic upgrade head` обязателен перед первым запуском.
+> OpenSearch и `rag_ingestion_service` поднимаются отдельно (см. их compose).
 
-Индексация документации:
-
-```bash
-python3 -m index_qdrant \
-    --input_dir ./docs \
-    --collection techdocs_hybrid \
-    --reset
-```
+Индексация корпуса выполняется на стороне ingestion (`/admin/techdocs/*`), не
+здесь. `tech_rag` только читает готовый индекс.
 
 Пример заполнения `.env`
 ```
@@ -54,16 +41,24 @@ DB_USER=postgres
 DB_PASSWORD=postgres
 DB_NAME=techdocs_rag_db
 
-# --- Qdrant ---
-QDRANT_HOST=localhost
-QDRANT_PORT=6335
-QDRANT_COLLECTION=techdocs_hybrid
+# --- ingestion (единственный writer технического корпуса) ---
+INGEST_INTERNAL_URL=http://127.0.0.1:8012
+# X-Internal-Service-Token = INGEST_INTERNAL_SERVICE_TOKEN из ingest.env
+INGEST_INTERNAL_TOKEN=<секрет>
 
-# --- Модели ---
-EMBED_MODEL=BAAI/bge-m3
-EMBED_DEVICE=cpu
-OLLAMA_MODEL=gemma2:9b
-OLLAMA_HOST=http://localhost:11434   # читается приложением; в docker-развёртывании — имя сервиса, а не localhost
+# --- технический корпус (read-only) ---
+# UUID системного набора (= INGEST_TECH_RAG_ID в ingestion). Ingestion
+# инициализирует набор автоматически при старте, вручную init вызывать не нужно.
+TECH_RAG_ID=<uuid>
+TECHDOCS_ALIAS=techdocs
+TECHDOCS_INDEX_NAME=techdocs-v1
+
+# --- OpenSearch (только чтение) ---
+OPENSEARCH_URL=http://localhost:9200
+
+# --- Генерация ---
+OLLAMA_MODEL=qwen3:8b
+OLLAMA_HOST=http://localhost:11434
 
 # --- Внутренняя аутентификация master -> агент ---
 ENV=dev
@@ -81,29 +76,41 @@ python3 main.py
 uvicorn main:app --host 127.0.0.1 --port 8004 --reload
 ```
 
-Веб-консоль Qdrant для отладки коллекции: `http://localhost:6335/dashboard`.
+### Идентификатор технического корпуса (`TECH_RAG_ID`)
+
+Это не секрет, а общий идентификатор набора: он должен **совпадать** с
+`INGEST_TECH_RAG_ID` в `rag_ingestion_service`. `tech_rag` использует его для
+`GET /v1/internal/rags/{id}` и для фильтра `term: rag_id = TECH_RAG_ID` в
+OpenSearch (граница изоляции корпуса).
+
+Генерация — один раз, потом значение фиксируется в обоих конфигах:
+
+```bash
+uuidgen
+# или
+python -c "import uuid; print(uuid.uuid4())"
+```
+
+> `openssl rand -hex 16` не подходит: это 32 hex-символа без дефисов, а не
+> валидный UUID. Нужен формат `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`.
+
+Инициализация набора на стороне ingestion происходит автоматически при старте
+(создаёт `rag_sets`-запись, индекс `techdocs-v1` и алиас `techdocs`), поэтому
+`POST /admin/techdocs/init` вызывать вручную не требуется — он остался как
+идемпотентная ручка для оператора.
 
 ## Модели
 
-Настраиваются через `.env`:
+Локально осталась только генеративная модель Ollama:
 
 ```env
-EMBED_MODEL=BAAI/bge-m3
-EMBED_DEVICE=cpu
-OLLAMA_MODEL=qwen3.6:35b
+OLLAMA_MODEL=qwen3:8b
+OLLAMA_HOST=http://localhost:11434
 ```
 
-`EMBED_DEVICE` — устройство для bge-m3 (`cpu`, `cuda`, `cuda:0`, `mps`).
-По умолчанию `cpu`: видеопамять нужна Ollama, а bge-m3 кодирует запрос на
-CPU за ~0.2–0.3 с. Модель загружается лениво, при первом обращении к
-retrieval, поэтому импорт приложения и тесты GPU не занимают.
-
-Предупреждение `You are sending unauthenticated requests to the HF Hub`
-безвредно (при `local_files_only=True` всё равно уходит запрос метаданных)
-и убирается переменной окружения `HF_HUB_OFFLINE=1`.
-
-Как чинить ту же проблему в остальных агентах (двойная загрузка эмбеддера при
-`python main.py --reload`): [guides/embedder-double-load-fix.md](guides/embedder-double-load-fix.md).
+Эмбеддер bge-m3 живёт в `rag_ingestion_service`, а не в `tech_rag`: запрос
+кодируется через `POST /embed`, поэтому в зависимостях нет
+torch/sentence-transformers/FlagEmbedding.
 
 ## База данных
 Миграции управляются через Alembic. Применить:
@@ -590,5 +597,5 @@ curl -k http://localhost:8004/health
 
 # readiness с зависимостями — под токеном
 curl -k http://localhost:8004/health/ready -H "X-Internal-Token: $T"
-# -> {"status": "ready", "postgres": true, "qdrant": true, "collection": true, "ollama": true, "bm25": true}
+# -> {"status": "ready", "postgres": true, "opensearch": true, "ollama": true, "ingestion": true}
 ```
